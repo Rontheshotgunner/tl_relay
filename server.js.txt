@@ -1,0 +1,89 @@
+// server.js - Slendytubbies RMXP Relay & Server Browser
+const net = require("net");
+
+const PORT = process.env.PORT || 50009;
+const rooms = new Map();
+let nextRoomId = 100;
+
+const server = net.createServer((sock) => {
+  sock.setNoDelay(true);
+  let buf = "";
+  let role = null;
+  let currentRoom = null;
+  let clientId = 1;
+
+  const send = (target, msg) => {
+    if (target && !target.destroyed) target.write(msg + "\n");
+  };
+
+  sock.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    let idx;
+    while ((idx = buf.indexOf("\n")) !== -1) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+
+      const parts = line.split("|");
+      const cmd = parts[0];
+
+      if (cmd === "LIST") {
+        rooms.forEach((r) => {
+          const count = 1 + r.clients.size;
+          send(sock, `ROOM|${r.id}|${r.name}|${r.mapId}|${count}|${r.max}`);
+        });
+        send(sock, "ENDLIST");
+      } else if (cmd === "HOST") {
+        const roomName = parts[1] || "Player's Room";
+        const mapId = parseInt(parts[2], 10) || 2;
+        const max = parseInt(parts[3], 10) || 4;
+        const id = nextRoomId++;
+        currentRoom = { id, name: roomName, mapId, max, host: sock, clients: new Map(), nextCid: 2 };
+        rooms.set(id, currentRoom);
+        role = "host";
+        send(sock, `HOSTED|${id}`);
+      } else if (cmd === "UPDATE_ROOM" && role === "host" && currentRoom) {
+        currentRoom.mapId = parseInt(parts[1], 10) || currentRoom.mapId;
+        currentRoom.max = parseInt(parts[2], 10) || currentRoom.max;
+      } else if (cmd === "JOIN") {
+        const roomId = parseInt(parts[1], 10);
+        const room = rooms.get(roomId);
+        if (!room || (1 + room.clients.size) >= room.max) {
+          send(sock, "ERR|Room full or closed");
+          continue;
+        }
+        role = "client";
+        currentRoom = room;
+        clientId = room.nextCid++;
+        room.clients.set(clientId, sock);
+        send(sock, `JOINED|${clientId}`);
+        send(room.host, `FROM|${clientId}|HELLO|${parts[2] || "Player"}|${parts[3] || "Player white"}`);
+      } else if (cmd === "BCAST" && role === "host" && currentRoom) {
+        const payload = parts.slice(1).join("|");
+        currentRoom.clients.forEach((cSock) => send(cSock, payload));
+      } else if (cmd === "TOHOST" && role === "client" && currentRoom) {
+        const payload = parts.slice(1).join("|");
+        send(currentRoom.host, `FROM|${clientId}|${payload}`);
+      }
+    }
+  });
+
+  const cleanup = () => {
+    if (!currentRoom) return;
+    if (role === "host") {
+      currentRoom.clients.forEach((cSock) => send(cSock, "CLOSED"));
+      rooms.delete(currentRoom.id);
+    } else if (role === "client") {
+      currentRoom.clients.delete(clientId);
+      send(currentRoom.host, `LEFT|${clientId}`);
+    }
+    currentRoom = null;
+  };
+
+  sock.on("close", cleanup);
+  sock.on("error", cleanup);
+});
+
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`ST3 Relay listening on port ${PORT}`);
+});
